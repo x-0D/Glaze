@@ -352,6 +352,19 @@ class OpenAiChatTransport implements ChatTransport {
 
               try {
                 final json = jsonDecode(data) as Map<String, dynamic>;
+                // OpenRouter (and some OpenAI-compatible providers) report
+                // mid-stream failures as `{error: …}` frames, or as the same
+                // object riding on a choice next to partial content. Without
+                // this check the frame reads as an empty chunk and the stream
+                // "completes" with truncated text and no error.
+                final frameError = _providerErrorFrame(
+                  json,
+                  response.requestOptions,
+                );
+                if (frameError != null) {
+                  unawaited(finishAfterCancel(frameError));
+                  return;
+                }
                 final choice = json['choices']?[0];
                 final delta = choice?['delta'];
                 final reason = choice?['finish_reason'];
@@ -498,6 +511,12 @@ class OpenAiChatTransport implements ChatTransport {
       );
     }
 
+    // A 200 body can still carry a provider error: mid-generation failures
+    // keep the HTTP status at 200 and put the error object in the body, at
+    // the top level or on the choice (the shape OpenRouter documents).
+    final frameError = _providerErrorFrame(data, response.requestOptions);
+    if (frameError != null) throw frameError;
+
     final choice =
         (data['choices'] is List && (data['choices'] as List).isNotEmpty)
         ? (data['choices'] as List).first
@@ -622,6 +641,64 @@ class OpenAiChatTransport implements ChatTransport {
     if (!normalized.startsWith('data:')) return null;
     final value = normalized.substring(5);
     return value.startsWith(' ') ? value.substring(1) : value;
+  }
+
+  /// Builds a [DioException] from a provider error object riding in a 200
+  /// response: `{error: {code, message, metadata?}}` at the top level, or the
+  /// same object on `choices[i].error` next to partial content — the shape
+  /// OpenRouter documents for failures that happen while the model is already
+  /// producing output. Returns null for normal chunks (including ones that
+  /// carry a null `error` field).
+  DioException? _providerErrorFrame(
+    Map<String, dynamic> json,
+    RequestOptions options,
+  ) {
+    Object? raw = json['error'];
+    if (raw == null) {
+      final choices = json['choices'];
+      if (choices is List) {
+        for (final entry in choices) {
+          if (entry is Map && entry['error'] != null) {
+            raw = entry['error'];
+            break;
+          }
+        }
+      }
+    }
+    if (raw == null) return null;
+    return DioException(
+      requestOptions: options,
+      type: DioExceptionType.badResponse,
+      message: _providerErrorMessage(raw),
+      error: raw,
+    );
+  }
+
+  /// One human-readable line from a provider error object: the message, the
+  /// HTTP-style code when present, and a short OR metadata hint (budget
+  /// windows, moderation reasons) when the body carries one.
+  String _providerErrorMessage(Object raw) {
+    if (raw is Map) {
+      final message = raw['message'];
+      final code = raw['code'];
+      final buffer = StringBuffer();
+      if (message is String && message.trim().isNotEmpty) {
+        buffer.write(message.trim());
+      } else {
+        buffer.write('Provider reported an error mid-stream');
+      }
+      if (code is int && code > 0) buffer.write(' (HTTP $code)');
+      final metadata = raw['metadata'];
+      if (metadata is Map) {
+        final hint = metadata['remedy_hint'] ?? metadata['reason'];
+        if (hint is String && hint.trim().isNotEmpty && hint.length <= 200) {
+          buffer.write(' — ${hint.trim()}');
+        }
+      }
+      return buffer.toString();
+    }
+    final text = raw.toString().trim();
+    return text.isEmpty ? 'Provider reported an error mid-stream' : text;
   }
 
   @override

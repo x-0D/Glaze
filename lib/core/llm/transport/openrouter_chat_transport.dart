@@ -8,40 +8,57 @@ import 'chat_transport_request.dart';
 import 'llm_protocol.dart';
 import 'openai_chat_transport.dart';
 
-/// OpenRouter transport. Hardcodes the OR base URL and layers OR-specific
-/// behaviour on top of the OpenAI Chat Completions wire format:
-/// - URL: always `https://openrouter.ai/api/v1/chat/completions`. Any
-///   endpoint passed in [ChatTransportRequest] is ignored.
-/// - Required headers: `HTTP-Referer` and `X-Title` for OR analytics
-///   attribution.
-/// - For Claude-via-OR models: applies `cachingAtDepthForOpenRouterClaude`
-///   and `cachingSystemPromptForOpenRouter` when [ChatTransportRequest.cacheControlTtl]
-///   is enabled. Other models leave messages untouched.
+/// OpenRouter transport — a subclass of [OpenAiChatTransport].
 ///
-/// Streaming/parsing reuses [OpenAiChatTransport] verbatim — OR's SSE chunks
-/// are OpenAI-compatible.
-class OpenRouterChatTransport implements ChatTransport {
+/// OR speaks the OpenAI Chat Completions wire format, so everything the base
+/// does is inherited verbatim: body building (sampling parameters, stop,
+/// tools, `response_format`), SSE parsing (reasoning deltas, tool-call
+/// assembly, the trailing usage chunk), the 408 retry, and error decoding.
+/// This class only layers OR-specific behaviour on top, per the OR docs
+/// (openrouter.ai/docs/api-reference):
+///
+/// - URL: always `https://openrouter.ai/api/v1/chat/completions` — any
+///   endpoint passed in [ChatTransportRequest] is ignored.
+/// - Headers: `HTTP-Referer` and `X-Title` app attribution, merged into every
+///   request by the inherited header block.
+/// - Sticky routing: `session_id` is sent when the caller enables it
+///   (`shouldSendOpenAiSessionId` matches on the openrouter.ai host).
+/// - Prompt caching: for Claude-via-OR models applies
+///   `cachingSystemPromptForOpenRouter` plus `cachingAtDepthForOpenRouterClaude`
+///   or stable-prefix markers when [ChatTransportRequest.cacheControlTtl] is
+///   on (top-level `cache_control` stays off — the markers live on the message
+///   parts). Other models rely on OR's automatic prompt caching.
+/// - Reasoning: `reasoning_effort` (the documented shorthand for
+///   `reasoning.effort`) is emitted by the inherited body builder with
+///   protocol-aware values from `resolveReasoningEffort`.
+/// - Every remaining OR request extension (`provider` routing preferences,
+///   `models` fallbacks, `plugins`, `metadata`, `min_p`, `top_a`,
+///   `repetition_penalty`, `verbosity`, `web_search_options`, `logit_bias`,
+///   `logprobs`, `seed`, `service_tier`, …) flows through the body via
+///   [ChatTransportRequest.extraRequestParameters] — the inherited builder
+///   merges those last, so they override the native fields.
+///
+/// Response-side OR extras are handled by the inherited parser too: the
+/// terminal usage chunk keeps its `usage` object in the aggregated raw
+/// response, `native_finish_reason` survives on the choice, SSE keep-alive
+/// comments are skipped, and mid-stream error frames (`{error: …}` events and
+/// `choices[i].error` next to partial content) surface as transport errors
+/// instead of being read as a normal completion.
+class OpenRouterChatTransport extends OpenAiChatTransport {
   static const String baseUrl = 'https://openrouter.ai/api/v1/chat/completions';
+  static const String modelsUrl = 'https://openrouter.ai/api/v1/models';
   static const String referer = 'https://github.com/hydall/Glaze';
   static const String title = 'Glaze';
 
   /// Cache depth used when the user enables `cacheControlTtl`.
   static const int _cacheDepth = 2;
 
-  final OpenAiChatTransport _inner;
+  OpenRouterChatTransport({super.dio})
+    : super(protocol: LlmProtocol.openrouter, extraHeaders: extraHeaders);
 
-  OpenRouterChatTransport({Dio? dio, OpenAiChatTransport? inner})
-    : _inner =
-          inner ??
-          OpenAiChatTransport(
-            dio: dio,
-            protocol: LlmProtocol.openrouter,
-            extraHeaders: const {'HTTP-Referer': referer, 'X-Title': title},
-          );
-
-  /// Pure: maps a neutral request to the OR-shaped request that
-  /// [OpenAiChatTransport] will execute (URL forced, headers padded,
-  /// cache_control applied where applicable). Exposed for unit testing.
+  /// Pure: maps a neutral request to the OR-shaped request that the inherited
+  /// [OpenAiChatTransport.stream] will execute (URL forced, cache_control
+  /// applied where applicable). Exposed for unit testing.
   static ChatTransportRequest buildRouterRequest(ChatTransportRequest input) {
     final ttl = _resolveTtl(input.cacheControlTtl);
 
@@ -126,7 +143,7 @@ class OpenRouterChatTransport implements ChatTransport {
     ChatTransportOnError? onError,
   }) {
     final routed = buildRouterRequest(request);
-    return _inner.stream(
+    return super.stream(
       request: routed,
       cancelToken: cancelToken,
       onUpdate: onUpdate,
@@ -142,12 +159,11 @@ class OpenRouterChatTransport implements ChatTransport {
   }) {
     // OR's models list lives at the hardcoded base regardless of what the
     // caller passes.
-    return _inner.fetchModels(endpoint: baseUrl, apiKey: apiKey);
+    return super.fetchModels(endpoint: modelsUrl, apiKey: apiKey);
   }
 
-  /// Adapter wrapping Dio's [Interceptor] is overkill for two static
-  /// headers — instead the OR transport uses its own [Dio] with default
-  /// headers. Exposed for tests that want to verify presence.
+  /// Attribution headers OR asks every app to send. Exposed for tests that
+  /// want to verify presence.
   static Map<String, String> get extraHeaders => const {
     'HTTP-Referer': referer,
     'X-Title': title,
